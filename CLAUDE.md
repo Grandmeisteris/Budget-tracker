@@ -4,59 +4,84 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A single-file, client-side monthly budget tracker web app, written in Lithuanian (`lang="lt"`). The entire application — markup, styles, and logic — lives in one file: `budget-tracker.html`. There is no build step, no package manager, and no server; it's opened directly in a browser (or hosted via GitHub Pages) and persists all data in `localStorage`.
+A client-side monthly budget tracker PWA, written in Lithuanian (`lang="lt"`). Markup, styles and logic all live in one file, `index.html`. There is no build step, no package manager and no server: it is opened directly in a browser (or hosted via GitHub Pages) and persists everything in `localStorage`.
+
+Supporting files:
+
+| File | Purpose |
+|---|---|
+| `index.html` | The whole app. |
+| `manifest.webmanifest` | PWA metadata (name, icons, standalone display). |
+| `sw.js` | Service worker: network-first for navigations, cache-first for assets. **Bump `CACHE` on every release** or clients keep the stale copy. |
+| `icon-*.png`, `apple-touch-icon.png` | Home-screen icons, generated from inline SVG (see git history for the generator). |
+| `budget-tracker.html` | Redirect stub for the old URL. Do not add logic here. |
 
 ## Development
 
-There is no build/lint/test tooling in this repo. To work on it:
+No build/lint/test tooling. To work on it:
 
-- **Run it**: open `budget-tracker.html` directly in a browser, or serve the directory with any static file server.
-- **Verify changes**: since there's no test suite, check syntax and behavior manually, e.g.:
+- **Run it**: open `index.html` in a browser, or serve the directory statically. The service worker needs `http(s)`, so use a server when testing PWA/offline behaviour.
+- **Syntax check**:
   ```bash
-  # Quick syntax check of the inline script
   node -e "
-  const fs = require('fs');
-  const html = fs.readFileSync('budget-tracker.html', 'utf8');
-  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-  new Function(script);
-  console.log('OK');
+  const fs=require('fs');
+  const s=fs.readFileSync('index.html','utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+  new Function(s); console.log('OK');
   "
   ```
-  For functional verification, drive the page with Playwright/Chromium (`/opt/pw-browsers/chromium` in this environment) — fill the add-entry modal, switch tabs, and read back `innerText`/`textContent` to confirm totals and rendered rows.
-- **Deployment**: the app is deployed via GitHub Pages serving `main` from the repo root; the live file is `budget-tracker.html` directly (no `index.html`).
+- **Functional checks**: drive the page with Playwright/Chromium (`/opt/pw-browsers/chromium`; the module lives at `/opt/node22/lib/node_modules`, so prefix `NODE_PATH=/opt/node22/lib/node_modules`). Seed `localStorage` with several months, then assert on `textContent`. Test at 402×874 (iPhone 16 Pro) — the bottom nav is the tightest layout constraint.
+- **Deployment**: GitHub Pages serves `main` from the repo root, so the live URL is the directory root.
 
 ## Architecture
 
-Everything is in `budget-tracker.html`, structured in three parts:
+`index.html` has three parts: a `<style>` block, a static HTML shell (header, `#summaryArea`, `#mainContent`, bottom nav, the modals), and one `<script>` with all logic. No framework, no modules.
 
-1. **`<style>`** — a dark-themed, mobile-first CSS design (CSS custom properties in `:root` for colors). Layout is built around a sticky header, a bottom tab-bar nav, and bottom-sheet modals (`.modal-overlay` / `.modal`).
-2. **Static shell HTML** — the header, empty containers (`#summaryArea`, `#mainContent`) that get their content replaced by JS, the bottom nav, and the add-entry modal (`#addModal`).
-3. **`<script>`** — all application logic, no framework, no modules.
+### Data model
 
-### Data model & persistence
+Everything lives in `localStorage`:
 
-- All transaction data is stored in `localStorage`, **keyed per calendar month**: `storageKey(d)` produces `bt_{year}_{month}` (e.g. `bt_2026_6`). `getData()`/`saveData()` read/write the object `{ expenses: [], income: [] }` for `currentDate`'s month. Switching months (`changeMonth`) just changes `currentDate` and re-renders — there is no cross-month aggregation beyond what `renderReport`'s month-over-month comparison does (see below).
-- Each entry (expense or income) has: `id` (timestamp via `Date.now()`), `cat`, `amount`, `desc`, `date` (`YYYY-MM-DD`).
-- Categories are hardcoded constants: `EXP_CATS` (expenses) and `INC_CATS` (income). `BUDGET_PLAN` and `INCOME_PLAN` hold the planned monthly amount per category, used by the Biudžetas tab to compute over/under-budget status. These plans are compile-time constants, not currently editable through the UI.
+| Key | Contents |
+|---|---|
+| `bt_{year}_{month}` | `{ expenses: [], income: [] }` for one calendar month. |
+| `bt_categories` | User's expense category list (defaults to `EXP_CATS`). |
+| `bt_budget_plan` | Planned monthly amount per category. |
+| `bt_fixed_expenses` | Recurring costs (see below). |
+| `bt_fixed_overrides` | `{ "<monthIdx>": { "<fixedId>": amount } }` — actual amount for a recurring cost in one month. |
+| `bt_invest_cats` | Categories treated as wealth transfer, not consumption. |
+| `bt_mig_housing`, `bt_last_backup` | Migration and backup bookkeeping. |
+
+Each entry has `id` (`Date.now()`), `cat`, `amount`, `desc`, `date` (`YYYY-MM-DD`).
+
+### Two invariants that the analysis depends on
+
+**1. Investments are not expenses.** Categories in `getInvestCats()` are wealth transfers. `splitFlows(data)` separates `consumption` from `invested`, and every behavioural rule, budget check and tip must run on consumption only. Suggesting the user cut an investment category is a bug, not a style choice — there is a regression assertion for exactly this.
+
+**2. A recurring cost only exists between its start and end month.** Fixed expenses carry `from`/`to` as absolute month indices (`monthIdx(d) = year*12 + month`; `null` means unbounded). `fixedActiveIn(f, d)` gates injection. Without this, adding rent today would retroactively rewrite every past month and corrupt all month-over-month comparisons. `stopFixed()` sets `to` rather than deleting, precisely to keep history intact.
+
+Fixed costs may also set `varies: true` (utilities, heating), in which case `bt_fixed_overrides` holds the real amount per month and `fixedAsExpensesFor(d)` substitutes it, flagging the result with `overridden`.
+
+`getEffectiveData()` / `getEffectiveMonthData(d)` return a month's stored entries **plus** its active recurring costs. Prefer these over `getData()` / `getMonthData()` anywhere totals are shown; use the raw ones only when mutating stored entries.
 
 ### Rendering model
 
-There's no virtual DOM or diffing — every render call does a full `innerHTML` replacement of its target container. The single entry point is `render()`, which always updates `#monthLabel` and `#summaryArea` (via `renderSummary()`), then dispatches to one of the per-tab render functions based on `currentPage`:
+No virtual DOM — every render replaces its container's `innerHTML` wholesale. `render()` is the single entry point: it updates the month label and `#summaryArea`, then dispatches on `currentPage` to `renderExpenses`, `renderIncome`, `renderFixed`, `renderBudget` or `renderReport`. Any state change calls `render()`. Inline `onclick` handlers are used throughout; string values passed into them go through `escQ()`.
 
-- `renderExpenses()` / `renderIncome()` — transaction lists for the current month, newest first.
-- `renderBudget()` — per-category planned vs. actual spend, computed by summing `data.expenses` grouped by `cat`.
-- `renderReport()` — month summary, income-by-source, top expense categories, and CSV export. This is also where `generateInsights(data)` (see below) is invoked and rendered as a list of Lithuanian-language observations.
+### Report
 
-Any state change (add/delete entry, change month, switch tab) calls `render()` to redraw. There's no partial update — always re-derive from `localStorage` and rebuild HTML strings via template literals.
+`renderReport()` composes: summary rows, `trendChart()` (6-month grouped bars, inline SVG), `computeScore()` (a 0–100 heuristic over surplus rate, investment rate, budget adherence and fixed-cost burden), `housingCard()`, `generateInsights()` and a category ranking.
 
-### Monthly analysis (`generateInsights`)
+`generateInsights(data)` returns `{ comparison, patterns, tips }`. Each observation is one self-contained threshold block appended to the relevant array — follow that pattern when extending. Housing is deliberately special-cased: a three-month rise in `Komunaliniai` is reported as seasonality, not as a forming habit.
 
-`renderReport()` calls `generateInsights(data)`, which compares the current month against the previous month (via `getMonthData(prevDate)`, a read-only helper distinct from `getData()`/`currentDate`) to generate a list of natural-language observations in Lithuanian: overall spend trend, the category with the biggest increase, budget overruns (against `BUDGET_PLAN`), dominant category share, largest single transaction, average transaction size, and a savings-rate verdict. Each rule pushes a string into an `insights` array only when its threshold condition is met (e.g. trend deltas under 5% are considered "no significant change" and get a neutral message instead). When extending this, follow the existing pattern: one self-contained `if`/threshold block per observation, appended to `insights`.
+The tips array is an intentional priority ladder: solvency → emergency fund → deploying idle cash → time to financial independence → housing → other fixed costs → budget overruns → small recurring purchases → lifestyle inflation. Savings are framed as compounded opportunity cost (`futureValue`, `yearsToFI`), not as abstract thrift.
 
-### Modals
+### Charts
 
-The add-entry modal (`#addModal`) is shared between expenses and income; `openModal(type)` swaps its title and category `<select>` options based on `modalType`, and `saveEntry()` pushes into `data.expenses` or `data.income` accordingly. Modals are shown/hidden via the `.open` class on `.modal-overlay`, and clicking the overlay background (not the sheet itself) closes them (see the `addEventListener('click', ...)` guard at the bottom of the script).
+Chart series use `--c-inc` / `--c-inv` / `--c-con` (`#16a34a`, `#3b82f6`, `#ef4444`). That order matters: blue separates green from red, which is what makes the palette pass colour-vision-deficiency checks on the `#1a1a1a` surface. Re-validate if you change them.
 
 ### Styling conventions
 
-Colors are centralized as CSS custom properties (`--bg`, `--surface`, `--green`, `--red`, etc.) in `:root`. Per-category colors for chart dots/tags are a separate hardcoded map in `getColor(cat)` in JS — when adding a category, add its color there too or it falls back to gray (`#888`).
+Colours are CSS custom properties in `:root`. Per-category dot colours are a separate map in `getColor(cat)` — add new categories there or they fall back to grey. Anything fixed-position near the bottom needs `pointer-events: none` while hidden, or it silently swallows taps on the bottom nav.
+
+### Backup
+
+`collectBackup()` / `applyBackup()` round-trip every `bt_*` key as JSON. Import **merges** by entry `id` and category name, so re-importing the same file is a no-op. Keep it that way.
